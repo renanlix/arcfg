@@ -14,32 +14,33 @@ if [[ ! -t 0 ]]; then
 fi
 
 # ----- Cores e saída --------------------------------------------------------
-B=$'\e[1m'; DIM=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
 
 info() { printf '%s==>%s %s\n' "$C$B" "$N" "$*" >&2; }
 ok()   { printf '%s ✔%s %s\n' "$G" "$N" "$*" >&2; }
 warn() { printf '%s !%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '%s ✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
 
-# Limpa a tela e mostra o título da seção. Cada seção aparece sozinha.
-section() {
-    [[ -t 2 ]] && clear 2>/dev/null || true
-    printf '%s%s━━━ %s ━━━%s\n\n' "$B" "$C" "$1" "$N" >&2
+# Limpa a tela (sequências ANSI direto no stderr, para não contaminar $(...)).
+# Chamada antes de CADA pergunta, para que ela apareça sozinha na tela.
+clear_screen() {
+    [[ -t 2 ]] && printf '\e[H\e[2J\e[3J' >&2 || true
 }
 
 # ----- Menu (somente seleção numérica) --------------------------------------
 
-# menu "Título" "Opção 1" "Opção 2" ...
+# menu "Pergunta" "Opção 1" "Opção 2" ...
 # Imprime em stdout o NÚMERO da opção escolhida (1-based).
 menu() {
     local title="$1"; shift
     local n=$# i sel
-    printf '%s%s%s\n' "$B" "$title" "$N" >&2
+    clear_screen
+    printf '%s%s%s\n\n' "$B" "$title" "$N" >&2
     for ((i = 1; i <= n; i++)); do
         printf '  %2d) %s\n' "$i" "${!i}" >&2
     done
     while true; do
-        read -r -p "  Escolha [1]: " sel
+        read -r -p $'\n  Escolha [1]: ' sel
         sel=${sel:-1}
         if [[ $sel =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= n )); then
             echo "$sel"; return
@@ -54,8 +55,10 @@ menu() {
 ask_yn() {
     local q="$1" d="$2" r hint
     [[ $d == s ]] && hint="S/n" || hint="s/N"
+    clear_screen
+    printf '%s%s%s\n\n' "$B" "$q" "$N" >&2
     while true; do
-        read -r -p "$q [$hint]: " r
+        read -r -p "  [$hint]: " r
         r=${r:-$d}
         case $r in
             s|S) return 0 ;;
@@ -70,8 +73,10 @@ ask_yn() {
 # Nome completo (descrição do usuário), ex.: "RENAN LOPES".
 ask_fullname() {
     local v pat='^[^"\\$]+$'
+    clear_screen
+    printf '%sNome completo do usuário%s\n\n' "$B" "$N" >&2
     while true; do
-        read -r -p "Nome completo do usuário (ex.: RENAN LOPES): " v
+        read -r -p "  (ex.: RENAN LOPES): " v
         v=$(printf '%s' "$v" | sed -E 's/^ +| +$//g')
         if [[ -z $v ]]; then
             warn "Nome obrigatório."
@@ -86,64 +91,67 @@ ask_fullname() {
 # Login derivado do nome completo: minúsculo, sem acentos, sem espaços.
 #   "RENAN" -> "renan"   "RENAN LOPES" -> "renanlopes"
 derive_username() {
-    local t u
-    t=$(printf '%s' "$1" | sed \
-        -e 's/á/a/g' \
-        -e 's/à/a/g' \
-        -e 's/â/a/g' \
-        -e 's/ã/a/g' \
-        -e 's/ä/a/g' \
-        -e 's/Á/a/g' \
-        -e 's/À/a/g' \
-        -e 's/Â/a/g' \
-        -e 's/Ã/a/g' \
-        -e 's/Ä/a/g' \
-        -e 's/é/e/g' \
-        -e 's/è/e/g' \
-        -e 's/ê/e/g' \
-        -e 's/ë/e/g' \
-        -e 's/É/e/g' \
-        -e 's/È/e/g' \
-        -e 's/Ê/e/g' \
-        -e 's/Ë/e/g' \
-        -e 's/í/i/g' \
-        -e 's/ì/i/g' \
-        -e 's/î/i/g' \
-        -e 's/ï/i/g' \
-        -e 's/Í/i/g' \
-        -e 's/Ì/i/g' \
-        -e 's/Î/i/g' \
-        -e 's/Ï/i/g' \
-        -e 's/ó/o/g' \
-        -e 's/ò/o/g' \
-        -e 's/ô/o/g' \
-        -e 's/õ/o/g' \
-        -e 's/ö/o/g' \
-        -e 's/Ó/o/g' \
-        -e 's/Ò/o/g' \
-        -e 's/Ô/o/g' \
-        -e 's/Õ/o/g' \
-        -e 's/Ö/o/g' \
-        -e 's/ú/u/g' \
-        -e 's/ù/u/g' \
-        -e 's/û/u/g' \
-        -e 's/ü/u/g' \
-        -e 's/Ú/u/g' \
-        -e 's/Ù/u/g' \
-        -e 's/Û/u/g' \
-        -e 's/Ü/u/g' \
-        -e 's/ç/c/g' \
-        -e 's/Ç/c/g' \
-        -e 's/ñ/n/g' \
-        -e 's/Ñ/n/g')
+    # Remove acentos por substituição literal do bash (independe do locale)
+    # e mantém só a-z e 0-9 em minúsculas.
+    local t="$1" u
+    t=${t//á/a}
+    t=${t//à/a}
+    t=${t//â/a}
+    t=${t//ã/a}
+    t=${t//ä/a}
+    t=${t//Á/a}
+    t=${t//À/a}
+    t=${t//Â/a}
+    t=${t//Ã/a}
+    t=${t//Ä/a}
+    t=${t//é/e}
+    t=${t//è/e}
+    t=${t//ê/e}
+    t=${t//ë/e}
+    t=${t//É/e}
+    t=${t//È/e}
+    t=${t//Ê/e}
+    t=${t//Ë/e}
+    t=${t//í/i}
+    t=${t//ì/i}
+    t=${t//î/i}
+    t=${t//ï/i}
+    t=${t//Í/i}
+    t=${t//Ì/i}
+    t=${t//Î/i}
+    t=${t//Ï/i}
+    t=${t//ó/o}
+    t=${t//ò/o}
+    t=${t//ô/o}
+    t=${t//õ/o}
+    t=${t//ö/o}
+    t=${t//Ó/o}
+    t=${t//Ò/o}
+    t=${t//Ô/o}
+    t=${t//Õ/o}
+    t=${t//Ö/o}
+    t=${t//ú/u}
+    t=${t//ù/u}
+    t=${t//û/u}
+    t=${t//ü/u}
+    t=${t//Ú/u}
+    t=${t//Ù/u}
+    t=${t//Û/u}
+    t=${t//Ü/u}
+    t=${t//ç/c}
+    t=${t//Ç/c}
+    t=${t//ñ/n}
+    t=${t//Ñ/n}
     u=$(printf '%s' "${t,,}" | tr -cd 'a-z0-9')
     echo "$u"
 }
 
 ask_hostname() {
     local v
+    clear_screen
+    printf '%sHostname%s\n\n' "$B" "$N" >&2
     while true; do
-        read -r -p "Hostname [nixos]: " v
+        read -r -p "  [nixos]: " v
         v=${v:-nixos}
         if [[ $v =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
             echo "$v"; return
@@ -155,8 +163,11 @@ ask_hostname() {
 # Pacotes extras: nomes separados por espaço. Enter = nenhum.
 ask_packages() {
     local v p ok
+    clear_screen
+    printf '%sPacotes extras do nixpkgs%s\n' "$B" "$N" >&2
+    printf '  Separados por espaço. Enter = nenhum.\n\n' >&2
     while true; do
-        read -r -p "Pacotes extras do nixpkgs (separados por espaço, Enter = nenhum): " v
+        read -r -p "  Pacotes: " v
         ok=true
         for p in $v; do
             if ! [[ $p =~ ^[A-Za-z0-9_+.-]+$ ]]; then
@@ -167,11 +178,14 @@ ask_packages() {
     done
 }
 
+# Senha digitada duas vezes, sem eco.
 ask_secret() {
     local p1 p2
+    clear_screen
+    printf '%s%s%s\n\n' "$B" "$1" "$N" >&2
     while true; do
-        read -r -s -p "$1: " p1; echo >&2
-        read -r -s -p "Confirme: " p2; echo >&2
+        read -r -s -p "  Senha: " p1; echo >&2
+        read -r -s -p "  Confirme: " p2; echo >&2
         if [[ -z $p1 ]]; then
             warn "Senha vazia."
         elif [[ $p1 != "$p2" ]]; then
@@ -196,6 +210,18 @@ part() {
     if [[ $DISK =~ [0-9]$ ]]; then echo "${DISK}p$1"; else echo "${DISK}$1"; fi
 }
 
+# Detecta GPU NVIDIA via sysfs (vendor 0x10de, classe de vídeo 0x03xxxx).
+has_nvidia_gpu() {
+    local d
+    for d in /sys/bus/pci/devices/*; do
+        [[ -r $d/vendor && -r $d/class ]] || continue
+        if [[ $(cat "$d/vendor") == 0x10de && $(cat "$d/class") == 0x03* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ----- 0. Verificações iniciais ---------------------------------------------
 [[ $EUID -eq 0 ]] || die "Execute como root (use sudo)."
 command -v nixos-install >/dev/null || die "nixos-install não encontrado. Use o ISO do NixOS."
@@ -207,53 +233,49 @@ if ! curl -fsS --max-time 10 -o /dev/null https://cache.nixos.org/nix-cache-info
     die "Sem internet. Conecte-se (nmtui / nmcli / wpa_supplicant) e rode o script de novo."
 fi
 ok "Internet OK (modo de boot: ${BOOT_MODE^^})"
+
+NVIDIA=0
+if has_nvidia_gpu; then
+    NVIDIA=1
+    ok "Placa NVIDIA detectada: o driver proprietário será instalado."
+fi
 sleep 1
 
-# ----- 1. Sistema -----------------------------------------------------------
-section "1/5  Sistema"
+# ----- Perguntas (cada uma aparece sozinha na tela) -------------------------
 
 HOST_NAME=$(ask_hostname)
 
 TZ_OPTS=("America/Sao_Paulo" "America/New_York")
-TZ_NAME=${TZ_OPTS[$(( $(menu "Fuso horário:" "${TZ_OPTS[@]}") - 1 ))]}
+TZ_NAME=${TZ_OPTS[$(( $(menu "Fuso horário" "${TZ_OPTS[@]}") - 1 ))]}
 
-# Idioma e teclado andam juntos: cada opção define locale + teclado do console + teclado gráfico.
 LANG_LABELS=("English (US)  - en_US.UTF-8 / teclado us" "Português (BR) - pt_BR.UTF-8 / teclado br-abnt2")
 LANG_LOCALE=(en_US.UTF-8 pt_BR.UTF-8)
 LANG_KEYMAP=(us br-abnt2)
 LANG_XKB=(us br)
-LANG_IDX=$(( $(menu "Idioma e teclado:" "${LANG_LABELS[@]}") - 1 ))
+LANG_IDX=$(( $(menu "Idioma e teclado" "${LANG_LABELS[@]}") - 1 ))
 LOCALE=${LANG_LOCALE[$LANG_IDX]}
 KEYMAP=${LANG_KEYMAP[$LANG_IDX]}
 XKB=${LANG_XKB[$LANG_IDX]}
-
-# ----- 2. Usuário -----------------------------------------------------------
-section "2/5  Usuário"
 
 while true; do
     USER_DESC=$(ask_fullname)
     USERNAME=$(derive_username "$USER_DESC")
     if [[ -z $USERNAME || ! $USERNAME =~ ^[a-z_][a-z0-9_-]*$ || $USERNAME == root ]]; then
+        clear_screen
         warn "Não foi possível gerar um login válido a partir de '$USER_DESC'. Tente outro nome."
+        sleep 2
         continue
     fi
-    info "Login do sistema: ${B}$USERNAME${N}"
     break
 done
 
 # A mesma senha é usada para o usuário e para o root.
-PASSWORD=$(ask_secret "Senha (usuário e root)")
-
-# ----- 3. Ambiente e pacotes ------------------------------------------------
-section "3/5  Ambiente gráfico e pacotes"
+PASSWORD=$(ask_secret "Senha para o usuário $USERNAME (também usada pelo root)")
 
 DE_NAMES=("Nenhum (somente terminal)" "GNOME" "KDE Plasma 6" "COSMIC")
-DE_IDX=$(( $(menu "Ambiente gráfico:" "${DE_NAMES[@]}") - 1 ))
+DE_IDX=$(( $(menu "Ambiente gráfico" "${DE_NAMES[@]}") - 1 ))
 
 EXTRA_PKGS=$(ask_packages)
-
-# ----- 4. Disco -------------------------------------------------------------
-section "4/5  Disco"
 
 mapfile -t DISK_NAMES < <(lsblk -dpno NAME | grep -Ev 'loop|sr[0-9]|rom|zram|ram[0-9]' || true)
 (( ${#DISK_NAMES[@]} > 0 )) || die "Nenhum disco utilizável encontrado."
@@ -262,32 +284,33 @@ DISK_LABELS=()
 for d in "${DISK_NAMES[@]}"; do
     DISK_LABELS+=("$(lsblk -dno NAME,SIZE,MODEL "$d" | awk '{$1=$1; print}')")
 done
-DISK_IDX=$(( $(menu "Disco de instalação (SERÁ APAGADO):" "${DISK_LABELS[@]}") - 1 ))
+DISK_IDX=$(( $(menu "Disco de instalação (SERÁ APAGADO)" "${DISK_LABELS[@]}") - 1 ))
 DISK=${DISK_NAMES[$DISK_IDX]}
 
-info "Sistema de arquivos da raiz: btrfs (subvolumes @ e @home, compressão zstd)"
-
-# ----- 5. Resumo e instalação ----------------------------------------------
-section "5/5  Resumo"
-
-printf '  %-18s %s (%s)\n' "Disco" "$DISK" "$BOOT_MODE" >&2
-printf '  %-18s %s\n'      "Sistema de arq." "btrfs" >&2
-printf '  %-18s %s\n'      "Hostname" "$HOST_NAME" >&2
-printf '  %-18s %s\n'      "Usuário" "$USERNAME ($USER_DESC), sudo" >&2
-printf '  %-18s %s\n'      "Fuso horário" "$TZ_NAME" >&2
-printf '  %-18s %s\n'      "Locale" "$LOCALE" >&2
-printf '  %-18s %s / %s\n' "Teclado" "$KEYMAP" "$XKB" >&2
-printf '  %-18s %s\n'      "Ambiente gráfico" "${DE_NAMES[$DE_IDX]}" >&2
-printf '  %-18s %s\n'      "Unfree" "sim" >&2
-printf '  %-18s %s\n'      "Pacotes extras" "${EXTRA_PKGS:-(nenhum)}" >&2
+# Resumo: a própria tela de confirmação.
+clear_screen
+printf '%sResumo da instalação%s\n\n' "$B" "$N" >&2
+printf '  %-20s %s (%s)\n' "Disco" "$DISK" "$BOOT_MODE" >&2
+printf '  %-20s %s\n'      "Sistema de arq." "btrfs (@ e @home, zstd)" >&2
+printf '  %-20s %s\n'      "Hostname" "$HOST_NAME" >&2
+printf '  %-20s %s\n'      "Usuário" "$USERNAME ($USER_DESC), sudo" >&2
+printf '  %-20s %s\n'      "Fuso horário" "$TZ_NAME" >&2
+printf '  %-20s %s / %s\n' "Teclado" "$KEYMAP" "$XKB" >&2
+printf '  %-20s %s\n'      "Ambiente gráfico" "${DE_NAMES[$DE_IDX]}" >&2
+printf '  %-20s %s\n'      "Driver NVIDIA" "$([[ $NVIDIA == 1 ]] && echo sim || echo não)" >&2
+printf '  %-20s %s\n'      "Unfree" "sim" >&2
+printf '  %-20s %s\n'      "Flatpak + Flathub" "sim" >&2
+printf '  %-20s %s\n'      "Pacotes extras" "${EXTRA_PKGS:-(nenhum)}" >&2
 echo >&2
 
 ask_yn "Confirma a instalação? TODOS OS DADOS DE $DISK SERÃO PERDIDOS." n || die "Cancelado."
 
-# Confirmação extra, digitada, contra cliques acidentais.
-read -r -p "Digite APAGAR para confirmar: " typed
+clear_screen
+printf '%sDigite APAGAR para confirmar%s\n\n' "$B" "$N" >&2
+read -r -p "  > " typed
 [[ $typed == APAGAR ]] || die "Cancelado."
 
+# ----- Instalação -----------------------------------------------------------
 info "Limpando $DISK..."
 swapoff -a 2>/dev/null || true
 umount -R /mnt 2>/dev/null || true
@@ -353,10 +376,12 @@ unset PASSWORD HASH
 # Bootloader
 if [[ $BOOT_MODE == uefi ]]; then
     BOOT_NIX="  boot.loader.systemd-boot.enable = true;
-  boot.loader.efi.canTouchEfiVariables = true;"
+  boot.loader.efi.canTouchEfiVariables = true;
+  boot.loader.timeout = 2;"
 else
     BOOT_NIX="  boot.loader.grub.enable = true;
-  boot.loader.grub.device = \"$DISK\";"
+  boot.loader.grub.device = \"$DISK\";
+  boot.loader.timeout = 2;"
 fi
 
 # Ambiente gráfico
@@ -383,6 +408,18 @@ if [[ -n $DE_NIX ]]; then
     pulse.enable = true;
   };
   security.rtkit.enable = true;"
+fi
+
+# Driver NVIDIA proprietário
+NVIDIA_NIX=""
+if [[ $NVIDIA == 1 ]]; then
+    NVIDIA_NIX="  hardware.graphics.enable = true;
+  services.xserver.videoDrivers = [ \"nvidia\" ];
+  hardware.nvidia = {
+    modesetting.enable = true;
+    open = true;
+    package = config.boot.kernelPackages.nvidiaPackages.stable;
+  };"
 fi
 
 PKGS="git wget curl htop $EXTRA_PKGS"
@@ -416,6 +453,24 @@ $BOOT_NIX
 
   # Memória
   zramSwap.enable = true;
+
+  # Flatpak + Flathub
+  services.flatpak.enable = true;
+  systemd.services.flathub-setup = {
+    description = "Adiciona o remote Flathub";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    path = [ pkgs.flatpak ];
+    script = "flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+  };
+
+  # Driver gráfico NVIDIA (proprietário)
+$NVIDIA_NIX
 
   # Ambiente gráfico
 $DE_NIX
