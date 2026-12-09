@@ -1,95 +1,160 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Pós-instalação do Fedora: RPM Fusion, remoção de apps, driver NVIDIA + Secure Boot.
+# Reutilizável: cada etapa verifica o estado atual e pula o que já foi feito.
+# Uso: bash fedora-postinstall.sh
 set -euo pipefail
 
-setup_system() {
-    if [ ! -f /etc/arch-release ]; then
-        echo -e '\e[32mThis script is for Arch Linux only!\e[0m'
-        exit 1
-    fi
-    
-    sudo sed -i 's/^#*\s*Color.*/Color\nILoveCandy/' /etc/pacman.conf
-    sudo sed -i 's/^#*\s*ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
-    sudo sed -i 's/^#*\s*timeout.*/timeout 2/' /boot/loader/loader.conf
-    sudo pacman -Syu --noconfirm
-    
-    sudo ufw reload
-    sudo ufw allow 53317/udp
-    sudo ufw allow 53317/tcp
-    
-    sudo mkdir -p /etc/environment.d
-    sudo tee /etc/environment.d/performance.conf > /dev/null <<EOF
-MESA_SHADER_CACHE_MAX_SIZE=12G
-__GL_SHADER_DISK_CACHE_SIZE=12000000000
-EOF
-}
+REMOVE_PKGS=(libreoffice firefox thunderbird nheko)
+NVIDIA_PKGS=(akmod-nvidia xorg-x11-drv-nvidia-cuda)
+MOK_KEY=/etc/pki/akmods/certs/public_key.der
+NEED_REBOOT=0
 
-install_drivers() {
-    if grep -qi "amd" /proc/cpuinfo; then
-        sudo pacman -S --noconfirm amd-ucode
-    else
-        sudo pacman -S --noconfirm intel-ucode
-    fi
-    
-    if lspci -nn | grep -E "VGA|3D|Display" | grep -qi "amd\|radeon"; then
-        sudo pacman -S --noconfirm vulkan-radeon
-    elif lspci -nn | grep -E "VGA|3D|Display" | grep -qi "intel"; then
-        sudo pacman -S --noconfirm vulkan-intel
-    else
-        sudo pacman -S --noconfirm nvidia-open
-    fi
-}
+log()  { printf '\033[1;34m[*]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
+skip() { printf '\033[1;33m[=]\033[0m %s — já aplicado, pulando\n' "$*"; }
+warn() { printf '\033[1;31m[!]\033[0m %s\n' "$*"; }
 
-install_base() {
-    sudo pacman -S --noconfirm msedit fastfetch flatpak fwupd reflector power-profiles-daemon
-    sudo systemctl enable fstrim.timer reflector.timer power-profiles-daemon
-    
-    sudo sed -i 's|^#*\s*--save.*|--save /etc/pacman.d/mirrorlist|' /etc/xdg/reflector/reflector.conf
-    sudo sed -i 's/^#*\s*--protocol.*/--protocol https/' /etc/xdg/reflector/reflector.conf
-    sudo sed -i 's/^#*\s*--country.*/--country "Brazil,United States"/' /etc/xdg/reflector/reflector.conf
-    sudo sed -i 's/^#*\s*--latest.*/--latest 10/' /etc/xdg/reflector/reflector.conf
-    sudo sed -i 's/^#*\s*--sort.*/--sort rate/' /etc/xdg/reflector/reflector.conf
-}
-
-install_desktop() {
-    sudo pacman -S --noconfirm cosmic-session cosmic-terminal cosmic-files cosmic-monitor cosmic-store cosmic-text-editor cosmic-player cosmic-wallpapers xdg-user-dirs xdg-desktop-portal-gtk
-    sudo systemctl enable cosmic-greeter
-}
-
-setup_updater() {
-    sudo tee /usr/local/bin/system-update > /dev/null <<'EOF'
-#!/bin/bash
-set -euo pipefail
-
-sudo pacman -Syu --noconfirm
-orphans=$(pacman -Qdtq 2>/dev/null || true)
-if [ -n "$orphans" ]; then
-    sudo pacman -Rnsu $orphans --noconfirm
+if [[ $EUID -ne 0 ]]; then
+  exec sudo -E bash "$0" "$@"
 fi
-sudo pacman -Sc --noconfirm
 
-echo -e '\e[32mSystem updated successfully, press enter to exit\e[0m'
-read -r
-EOF
+pkg_installed() { rpm -q --quiet "$1"; }
 
-    sudo chmod +x /usr/local/bin/system-update
-    sudo tee /usr/share/applications/system-update.desktop > /dev/null <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=System Update
-Exec=/usr/local/bin/system-update
-Icon=system-software-update
-Terminal=true
-Categories=System;
-EOF
+install_pkgs() {
+  local missing=() p
+  for p in "$@"; do
+    pkg_installed "$p" || missing+=("$p")
+  done
+  if ((${#missing[@]})); then
+    log "Instalando: ${missing[*]}"
+    dnf install -y "${missing[@]}"
+    ok "Instalado: ${missing[*]}"
+  else
+    skip "pacotes: $*"
+  fi
+}
+
+# Remove todos os pacotes instalados cujo nome começa com um dos prefixos informados
+remove_prefixes() {
+  local regex found=()
+  regex="^($(IFS='|'; echo "$*"))"
+  mapfile -t found < <(rpm -qa --qf '%{NAME}\n' | grep -E "$regex" | sort -u || true)
+  if ((${#found[@]})); then
+    log "Removendo: ${found[*]}"
+    dnf remove -y "${found[@]}"
+    ok "Removido: ${found[*]}"
+  else
+    skip "remoção de: $*"
+  fi
+}
+
+setup_rpmfusion() {
+  local fv repo todo=()
+  fv=$(rpm -E %fedora)
+  for repo in free nonfree; do
+    if pkg_installed "rpmfusion-${repo}-release"; then
+      skip "RPM Fusion ${repo}"
+    else
+      todo+=("https://mirrors.rpmfusion.org/${repo}/fedora/rpmfusion-${repo}-release-${fv}.noarch.rpm")
+    fi
+  done
+  if ((${#todo[@]})); then
+    log "Adicionando RPM Fusion"
+    dnf install -y "${todo[@]}"
+    ok "RPM Fusion adicionado"
+  fi
+}
+
+# Retorna: nvidia | other (AMD/Intel sem NVIDIA) | unknown
+detect_gpu() {
+  local gpus
+  gpus=$(lspci -nn 2>/dev/null | grep -iE 'vga|3d controller|display controller' || true)
+  if grep -qi 'nvidia' <<<"$gpus"; then
+    echo nvidia
+  elif grep -qiE 'amd|\bati\b|radeon|intel' <<<"$gpus"; then
+    echo other
+  else
+    echo unknown
+  fi
+}
+
+setup_secure_boot() {
+  install_pkgs mokutil
+
+  if ! mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'; then
+    skip "Secure Boot desativado (nada a fazer)"
+    return
+  fi
+
+  if [[ -f $MOK_KEY ]]; then
+    skip "chave MOK ($MOK_KEY)"
+  else
+    log "Gerando chave para assinar módulos (kmodgenca)"
+    kmodgenca -a
+    ok "Chave gerada"
+  fi
+
+  if mokutil --test-key "$MOK_KEY" 2>/dev/null | grep -q 'is already enrolled'; then
+    skip "chave MOK já registrada na firmware"
+  else
+    warn "Defina uma senha agora e anote. Ela será pedida na próxima inicialização."
+    mokutil --import "$MOK_KEY"
+    NEED_REBOOT=1
+    ok "Registro da chave agendado"
+  fi
+}
+
+build_nvidia_module() {
+  local kver
+  kver=$(uname -r)
+  if modinfo -k "$kver" nvidia >/dev/null 2>&1; then
+    skip "módulo nvidia compilado para $kver"
+    return
+  fi
+  log "Compilando módulo nvidia para $kver (pode levar alguns minutos)"
+  akmods --force --kernel "$kver"
+  ok "Módulo nvidia compilado e assinado"
+}
+
+install_nvidia() {
+  install_pkgs "${NVIDIA_PKGS[@]}"
+
+  if grubby --info=DEFAULT 2>/dev/null | grep -q 'nvidia-drm.modeset=1'; then
+    skip "argumento de kernel nvidia-drm.modeset=1"
+  else
+    log "Adicionando nvidia-drm.modeset=1 ao kernel"
+    grubby --update-kernel=ALL --args="nvidia-drm.modeset=1"
+    ok "nvidia-drm.modeset=1 adicionado"
+  fi
+
+  setup_secure_boot
+  build_nvidia_module
 }
 
 main() {
-    setup_system
-    install_drivers
-    install_base
-    install_desktop
-    setup_updater
-    echo -e '\e[32mInstallation complete!\e[0m'
+  install_pkgs pciutils
+  setup_rpmfusion
+  remove_prefixes "${REMOVE_PKGS[@]}"
+
+  case $(detect_gpu) in
+    nvidia)
+      log "GPU NVIDIA detectada"
+      install_nvidia
+      ;;
+    other)
+      log "GPU AMD/Intel detectada e nenhuma NVIDIA — driver NVIDIA não será instalado"
+      ;;
+    unknown)
+      warn "GPU não identificada — instalando driver NVIDIA por padrão"
+      install_nvidia
+      ;;
+  esac
+
+  echo
+  if ((NEED_REBOOT)); then
+    warn "Reinicie o computador. Na tela azul 'MOK Manager': Enroll MOK → Continue → Yes → digite a senha → Reboot."
+  fi
+  ok "Concluído. Após reiniciar, confira o driver com: nvidia-smi"
 }
 
-main
+main "$@"
