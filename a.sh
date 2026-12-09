@@ -147,10 +147,27 @@ set_boot_timeout() {
   ok "Tempo de boot ajustado para ${want}s"
 }
 
-main() {
-  log "Atualizando o sistema (dnf upgrade)"
-  dnf upgrade --refresh -y
+update_system() {
+  local rc=0
+  dnf check-update --refresh -q >/dev/null || rc=$?
+  if (( rc == 0 )); then
+    skip "sistema já atualizado"
+    return
+  elif (( rc != 100 )); then
+    warn "Falha ao verificar atualizações (código $rc), continuando sem atualizar"
+    return
+  fi
+
+  log "Atualizações encontradas, aplicando (dnf upgrade)"
+  dnf upgrade -y
   ok "Sistema atualizado"
+  warn "Reiniciando para carregar o kernel atualizado. Execute o script novamente após o boot."
+  systemctl reboot
+  exit 0
+}
+
+main() {
+  update_system
 
   install_pkgs pciutils
   setup_rpmfusion
