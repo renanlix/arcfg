@@ -132,6 +132,10 @@ install_nvidia() {
 }
 
 main() {
+  log "Atualizando o sistema (dnf upgrade)"
+  dnf upgrade --refresh -y
+  ok "Sistema atualizado"
+
   install_pkgs pciutils
   setup_rpmfusion
   remove_prefixes "${REMOVE_PKGS[@]}"
