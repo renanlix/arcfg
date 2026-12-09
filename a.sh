@@ -1,198 +1,89 @@
 #!/usr/bin/env bash
-# Pós-instalação do Fedora: RPM Fusion, remoção de apps, driver NVIDIA + Secure Boot.
-# Reutilizável: cada etapa verifica o estado atual e pula o que já foi feito.
-# Uso: bash fedora-postinstall.sh
 set -euo pipefail
+grep -q '^ID=fedora$' /etc/os-release || { echo "Este script é só para Fedora."; exit 1; }
+[[ $EUID -eq 0 ]] || exec sudo -E bash "$0" "$@"
 
-REMOVE_PKGS=(libreoffice firefox thunderbird nheko)
-NVIDIA_PKGS=(akmod-nvidia xorg-x11-drv-nvidia-cuda)
-MOK_KEY=/etc/pki/akmods/certs/public_key.der
-NEED_REBOOT=0
-
-log()  { printf '\033[1;34m[*]\033[0m %s\n' "$*"; }
-ok()   { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
-skip() { printf '\033[1;33m[=]\033[0m %s — já aplicado, pulando\n' "$*"; }
-warn() { printf '\033[1;31m[!]\033[0m %s\n' "$*"; }
-
-if [[ $EUID -ne 0 ]]; then
-  exec sudo -E bash "$0" "$@"
-fi
-
-pkg_installed() { rpm -q --quiet "$1"; }
+REBOOT=0
+log()  { printf '[*] %s\n' "$*"; }
+skip() { printf '[=] %s — já aplicado\n' "$*"; }
+need() { rpm -q --quiet "$1"; }
 
 install_pkgs() {
-  local missing=() p
-  for p in "$@"; do
-    pkg_installed "$p" || missing+=("$p")
-  done
-  if ((${#missing[@]})); then
-    log "Instalando: ${missing[*]}"
-    dnf install -y "${missing[@]}"
-    ok "Instalado: ${missing[*]}"
-  else
-    skip "pacotes: $*"
-  fi
+  local m=() p
+  for p in "$@"; do need "$p" || m+=("$p"); done
+  if ((${#m[@]})); then log "Instalando: ${m[*]}"; dnf install -y "${m[@]}"; else skip "pacotes: $*"; fi
 }
 
-# Remove todos os pacotes instalados cujo nome começa com um dos prefixos informados
 remove_prefixes() {
-  local regex found=()
-  regex="^($(IFS='|'; echo "$*"))"
-  mapfile -t found < <(rpm -qa --qf '%{NAME}\n' | grep -E "$regex" | sort -u || true)
-  if ((${#found[@]})); then
-    log "Removendo: ${found[*]}"
-    dnf remove -y "${found[@]}"
-    ok "Removido: ${found[*]}"
-  else
-    skip "remoção de: $*"
-  fi
+  local re="^($(IFS='|'; echo "$*"))" f=()
+  mapfile -t f < <(rpm -qa --qf '%{NAME}\n' | grep -E "$re" | sort -u || true)
+  if ((${#f[@]})); then log "Removendo: ${f[*]}"; dnf remove -y "${f[@]}"; else skip "remoção: $*"; fi
 }
 
-setup_rpmfusion() {
-  local fv repo todo=()
-  fv=$(rpm -E %fedora)
-  for repo in free nonfree; do
-    if pkg_installed "rpmfusion-${repo}-release"; then
-      skip "RPM Fusion ${repo}"
-    else
-      todo+=("https://mirrors.rpmfusion.org/${repo}/fedora/rpmfusion-${repo}-release-${fv}.noarch.rpm")
-    fi
-  done
-  if ((${#todo[@]})); then
-    log "Adicionando RPM Fusion"
-    dnf install -y "${todo[@]}"
-    ok "RPM Fusion adicionado"
-  fi
-}
-
-# Retorna: nvidia | other (AMD/Intel sem NVIDIA) | unknown
-detect_gpu() {
-  local gpus
-  gpus=$(lspci -nn 2>/dev/null | grep -iE 'vga|3d controller|display controller' || true)
-  if grep -qi 'nvidia' <<<"$gpus"; then
-    echo nvidia
-  elif grep -qiE 'amd|\bati\b|radeon|intel' <<<"$gpus"; then
-    echo other
-  else
-    echo unknown
-  fi
-}
-
-setup_secure_boot() {
-  install_pkgs mokutil
-
-  if ! mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'; then
-    skip "Secure Boot desativado (nada a fazer)"
-    return
-  fi
-
-  if [[ -f $MOK_KEY ]]; then
-    skip "chave MOK ($MOK_KEY)"
-  else
-    log "Gerando chave para assinar módulos (kmodgenca)"
-    kmodgenca -a
-    ok "Chave gerada"
-  fi
-
-  if mokutil --test-key "$MOK_KEY" 2>/dev/null | grep -q 'is already enrolled'; then
-    skip "chave MOK já registrada na firmware"
-  else
-    warn "Defina uma senha agora e anote. Ela será pedida na próxima inicialização."
-    mokutil --import "$MOK_KEY"
-    NEED_REBOOT=1
-    ok "Registro da chave agendado"
-  fi
-}
-
-build_nvidia_module() {
-  local kver
-  kver=$(uname -r)
-  if modinfo -k "$kver" nvidia >/dev/null 2>&1; then
-    skip "módulo nvidia compilado para $kver"
-    return
-  fi
-  log "Compilando módulo nvidia para $kver (pode levar alguns minutos)"
-  akmods --force --kernel "$kver"
-  ok "Módulo nvidia compilado e assinado"
-}
-
-install_nvidia() {
-  install_pkgs "${NVIDIA_PKGS[@]}"
-
-  if grubby --info=DEFAULT 2>/dev/null | grep -q 'nvidia-drm.modeset=1'; then
-    skip "argumento de kernel nvidia-drm.modeset=1"
-  else
-    log "Adicionando nvidia-drm.modeset=1 ao kernel"
-    grubby --update-kernel=ALL --args="nvidia-drm.modeset=1"
-    ok "nvidia-drm.modeset=1 adicionado"
-  fi
-
-  setup_secure_boot
-  build_nvidia_module
-}
-
-set_boot_timeout() {
-  local want=2
-  if grep -qE "^GRUB_TIMEOUT=${want}\$" /etc/default/grub; then
-    skip "tempo de boot (${want}s)"
-    return
-  fi
-  log "Ajustando tempo de boot para ${want}s"
-  if grep -q '^GRUB_TIMEOUT=' /etc/default/grub; then
-    sed -i "s/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=${want}/" /etc/default/grub
-  else
-    echo "GRUB_TIMEOUT=${want}" >> /etc/default/grub
-  fi
-  grub2-mkconfig -o /boot/grub2/grub.cfg
-  ok "Tempo de boot ajustado para ${want}s"
-}
-
-update_system() {
+update() {
   local rc=0
   dnf check-update --refresh -q >/dev/null || rc=$?
-  if (( rc == 0 )); then
-    skip "sistema já atualizado"
-    return
-  elif (( rc != 100 )); then
-    warn "Falha ao verificar atualizações (código $rc), continuando sem atualizar"
-    return
-  fi
-
-  log "Atualizações encontradas, aplicando (dnf upgrade)"
-  dnf upgrade -y
-  ok "Sistema atualizado"
-  warn "Reiniciando para carregar o kernel atualizado. Execute o script novamente após o boot."
-  systemctl reboot
-  exit 0
-}
-
-main() {
-  update_system
-
-  install_pkgs pciutils
-  setup_rpmfusion
-  remove_prefixes "${REMOVE_PKGS[@]}"
-  set_boot_timeout
-
-  case $(detect_gpu) in
-    nvidia)
-      log "GPU NVIDIA detectada"
-      install_nvidia
-      ;;
-    other)
-      log "GPU AMD/Intel detectada e nenhuma NVIDIA — driver NVIDIA não será instalado"
-      ;;
-    unknown)
-      warn "GPU não identificada — instalando driver NVIDIA por padrão"
-      install_nvidia
-      ;;
+  case $rc in
+    0)   skip "sistema atualizado" ;;
+    100) log "Atualizando e reiniciando (rode o script de novo após o boot)"
+         dnf upgrade -y; systemctl reboot; exit 0 ;;
+    *)   log "Falha ao verificar atualizações (código $rc), seguindo" ;;
   esac
-
-  echo
-  if ((NEED_REBOOT)); then
-    warn "Reinicie o computador. Na tela azul 'MOK Manager': Enroll MOK → Continue → Yes → digite a senha → Reboot."
-  fi
-  ok "Concluído. Após reiniciar, confira o driver com: nvidia-smi"
 }
 
-main "$@"
+rpmfusion() {
+  local v repo todo=()
+  v=$(rpm -E %fedora)
+  for repo in free nonfree; do
+    need "rpmfusion-$repo-release" || todo+=("https://mirrors.rpmfusion.org/$repo/fedora/rpmfusion-$repo-release-$v.noarch.rpm")
+  done
+  if ((${#todo[@]})); then log "Adicionando RPM Fusion"; dnf install -y "${todo[@]}"; else skip "RPM Fusion"; fi
+}
+
+boot_timeout() {
+  if grep -q '^GRUB_TIMEOUT=2$' /etc/default/grub; then skip "boot timeout 2s"; return; fi
+  log "Definindo boot timeout para 2s"
+  if grep -q '^GRUB_TIMEOUT=' /etc/default/grub; then
+    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=2/' /etc/default/grub
+  else
+    echo 'GRUB_TIMEOUT=2' >> /etc/default/grub
+  fi
+  grub2-mkconfig -o /boot/grub2/grub.cfg
+}
+
+secure_boot() {
+  mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled' || { skip "Secure Boot desativado"; return; }
+  local key=/etc/pki/akmods/certs/public_key.der
+  [[ -f $key ]] || { log "Gerando chave MOK"; kmodgenca -a; }
+  if mokutil --test-key "$key" 2>/dev/null | grep -q 'is already enrolled'; then
+    skip "chave MOK registrada"
+  else
+    log "Defina uma senha para registrar a chave MOK (será pedida no próximo boot)"
+    mokutil --import "$key"
+    REBOOT=1
+  fi
+}
+
+nvidia() {
+  install_pkgs akmod-nvidia xorg-x11-drv-nvidia-cuda
+  secure_boot
+}
+
+update
+rpmfusion
+remove_prefixes libreoffice firefox thunderbird nheko
+boot_timeout
+
+gpus=$(lspci -nn 2>/dev/null | grep -iE 'vga|3d controller|display controller' || true)
+if grep -qi nvidia <<<"$gpus" || ! grep -qiE 'amd|\bati\b|radeon|intel' <<<"$gpus"; then
+  nvidia
+else
+  log "GPU AMD/Intel sem NVIDIA, driver não instalado"
+fi
+
+if ((REBOOT)); then
+  echo "Reinicie. Na tela azul MOK Manager: Enroll MOK > Continue > Yes > senha > Reboot."
+fi
+echo "Concluído. Após reiniciar, confira com: nvidia-smi"
+read -rp "Reiniciar agora? [s/N] " r
+if [[ $r =~ ^[sS]$ ]]; then systemctl reboot; fi
