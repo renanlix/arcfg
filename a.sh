@@ -8,6 +8,7 @@ REMOVE_PKGS=(libreoffice firefox thunderbird nheko)
 NVIDIA_PKGS=(akmod-nvidia xorg-x11-drv-nvidia-cuda)
 MOK_KEY=/etc/pki/akmods/certs/public_key.der
 NEED_REBOOT=0
+MOK_PENDING=0
 
 log()  { printf '\033[1;34m[*]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
@@ -99,21 +100,35 @@ setup_secure_boot() {
   else
     warn "Defina uma senha agora e anote. Ela será pedida na próxima inicialização."
     mokutil --import "$MOK_KEY"
-    NEED_REBOOT=1
+    MOK_PENDING=1
     ok "Registro da chave agendado"
   fi
 }
 
 build_nvidia_module() {
-  local kver
+  local kver newest
   kver=$(uname -r)
+  newest=$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort -V | tail -1)
+
+  # Os headers (kernel-devel) são necessários para compilar o módulo.
+  # Se o kernel em execução não tiver headers disponíveis, compila para o kernel mais novo instalado.
+  if ! pkg_installed "kernel-devel-$kver" && ! dnf install -y "kernel-devel-$kver"; then
+    warn "kernel-devel-$kver indisponível; compilando para o kernel mais novo instalado ($newest)"
+    kver=$newest
+    install_pkgs "kernel-devel-$kver"
+    NEED_REBOOT=1
+  fi
+
   if modinfo -k "$kver" nvidia >/dev/null 2>&1; then
     skip "módulo nvidia compilado para $kver"
     return
   fi
   log "Compilando módulo nvidia para $kver (pode levar alguns minutos)"
-  akmods --force --kernel "$kver"
-  ok "Módulo nvidia compilado e assinado"
+  if akmods --force --kernel "$kver"; then
+    ok "Módulo nvidia compilado e assinado para $kver"
+  else
+    warn "Falha ao compilar o módulo. Veja o log em /var/cache/akmods/ e tente: sudo akmods --force --kernel $kver"
+  fi
 }
 
 install_nvidia() {
@@ -131,6 +146,22 @@ install_nvidia() {
   build_nvidia_module
 }
 
+set_boot_timeout() {
+  local want=2
+  if grep -qE "^GRUB_TIMEOUT=${want}\$" /etc/default/grub; then
+    skip "tempo de boot (${want}s)"
+    return
+  fi
+  log "Ajustando tempo de boot para ${want}s"
+  if grep -q '^GRUB_TIMEOUT=' /etc/default/grub; then
+    sed -i "s/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=${want}/" /etc/default/grub
+  else
+    echo "GRUB_TIMEOUT=${want}" >> /etc/default/grub
+  fi
+  grub2-mkconfig -o /boot/grub2/grub.cfg
+  ok "Tempo de boot ajustado para ${want}s"
+}
+
 main() {
   log "Atualizando o sistema (dnf upgrade)"
   dnf upgrade --refresh -y
@@ -139,6 +170,7 @@ main() {
   install_pkgs pciutils
   setup_rpmfusion
   remove_prefixes "${REMOVE_PKGS[@]}"
+  set_boot_timeout
 
   case $(detect_gpu) in
     nvidia)
@@ -156,7 +188,10 @@ main() {
 
   echo
   if ((NEED_REBOOT)); then
-    warn "Reinicie o computador. Na tela azul 'MOK Manager': Enroll MOK → Continue → Yes → digite a senha → Reboot."
+    warn "Reinicie o computador para carregar o novo kernel."
+  fi
+  if ((MOK_PENDING)); then
+    warn "Na tela azul 'MOK Manager': Enroll MOK → Continue → Yes → digite a senha → Reboot."
   fi
   ok "Concluído. Após reiniciar, confira o driver com: nvidia-smi"
 }
